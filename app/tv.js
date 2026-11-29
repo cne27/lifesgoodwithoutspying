@@ -175,8 +175,10 @@ window.nospyTv = function (log, isActive) {
     function ctl(action, quiet, timeoutMs) {
         var repeatable = REPEATABLE_ACTIONS[action.split(' ')[0]] === true;
         var limit = timeoutMs || (repeatable ? HBC_ATTEMPT_MS : LUNA_TIMEOUT_MS);
+        // Quote every word: this string runs as root, so nothing in a key may reach the shell unquoted.
+        var args = action.split(' ').map(shq).join(' ');
         return appInfo().then(function (info) {
-            return exec('sh ' + shq(info.folderPath + '/init/nospy-ctl.sh') + ' ' + action, quiet, limit, repeatable);
+            return exec('sh ' + shq(info.folderPath + '/init/nospy-ctl.sh') + ' ' + args, quiet, limit, repeatable);
         });
     }
     var JOB_POLL_MS = 2000;

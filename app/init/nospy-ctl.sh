@@ -14,14 +14,19 @@ LINK="$INITD/50-lifesgoodwithoutspying"
 LOG="/var/lib/webosbrew/lifesgoodwithoutspying.log"
 # The most recent self-test report.
 SELFTEST_LOG="/var/lib/webosbrew/lifesgoodwithoutspying-selftest.log"
-TMP="/tmp/lifesgoodwithoutspying.ctl.$$"
-
-# Drop our scratch files however we exit.
-trap 'rm -f "$TMP"*' EXIT
 
 SELF="$(realpath "$0")"
 DIR="$(dirname "$SELF")"
 . "$DIR/nospy-lib.sh"
+
+if ! run_dir_ready; then
+    echo "cannot create the private runtime directory $RUN_DIR" >&2
+    exit 1
+fi
+TMP="$RUN_DIR/lifesgoodwithoutspying.ctl.$$"
+
+# Drop our scratch files however we exit; "$TMP".* so pid 12 never matches pid 123's files.
+trap 'rm -f "$TMP" "$TMP".*' EXIT
 
 APPLY="$DIR/nospy-apply.sh"
 REMOVE="$DIR/nospy-remove.sh"
@@ -110,8 +115,8 @@ selftest_answering() {
 #
 # Both files describe jobs of the current boot only, so they live in /tmp: a
 # pid saved before a reboot can name an unrelated process after it.
-JOB_STATE="/tmp/lifesgoodwithoutspying.job"
-JOB_RESULT="/tmp/lifesgoodwithoutspying.job-result"
+JOB_STATE="$RUN_DIR/lifesgoodwithoutspying.job"
+JOB_RESULT="$RUN_DIR/lifesgoodwithoutspying.job-result"
 # Hard cap on one job. A stage that outlives it gets SIGTERM, so apply can
 # remove its scratch files, and SIGKILL JOB_GRACE seconds later. The UI always
 # gets an answer instead of polling a job that never ends. The shell acts on

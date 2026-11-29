@@ -24,13 +24,17 @@ exception_load
 BLOCKDIR="$DIR/blocklist.d"
 DNS_FILTER_INIT="$DIR/nospy-dns-filter.sh"
 DNS_FILTER_STATE="/var/lib/webosbrew/lifesgoodwithoutspying-dns-filter.state"
-DOMAINS_TMP="/tmp/lifesgoodwithoutspying.domains.$$"
-KEYS_TMP="/tmp/lifesgoodwithoutspying.keys.$$"
-UNITS_TMP="/tmp/lifesgoodwithoutspying.units.$$"
-EXECS_TMP="/tmp/lifesgoodwithoutspying.execs.$$"
-SERVICES_TMP="/tmp/lifesgoodwithoutspying.services.$$"
-APPS_TMP="/tmp/lifesgoodwithoutspying.apps.$$"
-FOREIGN_TMP="/tmp/lifesgoodwithoutspying.foreign.$$"
+if ! run_dir_ready; then
+    echo "[-] cannot create the private runtime directory $RUN_DIR; nothing applied"
+    exit 1
+fi
+DOMAINS_TMP="$RUN_DIR/lifesgoodwithoutspying.domains.$$"
+KEYS_TMP="$RUN_DIR/lifesgoodwithoutspying.keys.$$"
+UNITS_TMP="$RUN_DIR/lifesgoodwithoutspying.units.$$"
+EXECS_TMP="$RUN_DIR/lifesgoodwithoutspying.execs.$$"
+SERVICES_TMP="$RUN_DIR/lifesgoodwithoutspying.services.$$"
+APPS_TMP="$RUN_DIR/lifesgoodwithoutspying.apps.$$"
+FOREIGN_TMP="$RUN_DIR/lifesgoodwithoutspying.foreign.$$"
 
 # Scratch files are per-run and multi-megabyte-free, but never cleaned before;
 # remove them however we exit.

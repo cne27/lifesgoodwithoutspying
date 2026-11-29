@@ -1,3 +1,4 @@
+import { randomBytes } from 'crypto';
 import * as dgram from 'dgram';
 import * as dns from 'dns';
 import * as net from 'net';
@@ -54,7 +55,6 @@ export class DnsFilterProxy {
   private readonly callbacks: ProxyCallbacks;
   private readonly pendingUdp = new Map<number, PendingUdp>();
   private readonly tcpClients: net.Socket[] = [];
-  private nextUpstreamId = 0;
   private nextUpstreamTcpPortIndex = 0;
   private readonly tcpUpstreams: net.Socket[] = [];
 
@@ -395,10 +395,18 @@ export class DnsFilterProxy {
     return true;
   }
 
+  // Random IDs: the upstream source port is fixed for the NAT exemption, so a guessable ID would leave spoofed replies only one number to hit.
   private allocateUpstreamId(): number | null {
-    for (let attempt = 0; attempt < 0x10000; attempt += 1) {
-      const id = this.nextUpstreamId;
-      this.nextUpstreamId = (this.nextUpstreamId + 1) & 0xffff;
+    if (this.pendingUdp.size >= 0x10000) {
+      return null;
+    }
+    for (let attempt = 0; attempt < 64; attempt += 1) {
+      const id = randomBytes(2).readUInt16BE(0);
+      if (!this.pendingUdp.has(id)) {
+        return id;
+      }
+    }
+    for (let id = 0; id < 0x10000; id += 1) {
       if (!this.pendingUdp.has(id)) {
         return id;
       }

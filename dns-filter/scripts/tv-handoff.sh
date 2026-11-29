@@ -508,7 +508,7 @@ wait_for_service_snapshot() {
 connman_config() {
     option="$1"
     shift
-    command_file="/tmp/nospy-dns-connman.$$"
+    command_file="$(mktemp /tmp/nospy-dns-connman.XXXXXX)" || return 1
     {
         printf 'config %s %s' "$SERVICE" "$option"
         for value in "$@"; do

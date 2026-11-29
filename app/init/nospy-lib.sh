@@ -7,10 +7,54 @@ HOSTS_GEN="/var/lib/webosbrew/lifesgoodwithoutspying.hosts"
 HOSTS_PENDING="/var/lib/webosbrew/lifesgoodwithoutspying.hosts-pending"
 DNS_BLOCKLIST="/var/lib/webosbrew/lifesgoodwithoutspying.dns"
 CLOCK_SYNC_DELAY=60
+# Per-boot state lives here, not loose in /tmp, so no other user can plant a symlink where root writes.
+RUN_DIR="/tmp/lifesgoodwithoutspying.run"
 # Token of the current NTP clock worker; removing it stops the worker.
-NTP_TOKEN="/tmp/lifesgoodwithoutspying.ntp"
+NTP_TOKEN="$RUN_DIR/lifesgoodwithoutspying.ntp"
 # Token of the worker that starts the DNS filter once the network is up.
-DNS_RETRY_TOKEN="/tmp/lifesgoodwithoutspying.dns-retry"
+DNS_RETRY_TOKEN="$RUN_DIR/lifesgoodwithoutspying.dns-retry"
+
+# Exit 0 if $1 is a real directory owned by the current user with mode $2 (an ls mode string).
+private_dir_ok() {
+    [ -d "$1" ] && [ ! -L "$1" ] || return 1
+    p_want="$2"
+    p_line="$(ls -ldn "$1" 2>/dev/null)" || return 1
+    set -- $p_line
+    case "$1" in
+        "$p_want"|"$p_want".|"$p_want"+) ;;
+        *) return 1 ;;
+    esac
+    [ "$3" = "$(id -u)" ]
+}
+
+# Make directory $1, mode 700 and owned by us, moving aside anything else squatting the name.
+private_dir() {
+    p_dir="$1"
+    if [ -e "$p_dir" ] || [ -L "$p_dir" ]; then
+        private_dir_ok "$p_dir" drwx------ && return 0
+        mv -f "$p_dir" "$p_dir.stale.$$" 2>/dev/null || return 1
+    fi
+    mkdir -m 700 "$p_dir" 2>/dev/null || return 1
+    private_dir_ok "$p_dir" drwx------
+}
+
+# Make the runtime directory that only root can enter.
+run_dir_ready() {
+    private_dir "$RUN_DIR"
+}
+
+# Print $1 single-quoted for a shell command string, with any single quote inside escaped.
+shell_quote() {
+    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+# Write stdin to $1 through a fresh temp file and a rename, so an existing symlink is replaced, never followed.
+atomic_write() {
+    w_tmp="$(mktemp "$1.XXXXXX" 2>/dev/null)" || return 1
+    cat > "$w_tmp" && chmod 644 "$w_tmp" && mv -f "$w_tmp" "$1" && return 0
+    rm -f "$w_tmp"
+    return 1
+}
 
 # Defaults
 conf_default() {
@@ -236,31 +280,43 @@ hosts_foreign_lines() {
 # many copies it replaced.
 #
 # A jail's etc belongs to the app's uid, so nothing in it is followed or read:
-# we cd into it and check that we landed where we meant to, make a temporary
-# file there, and rename it over the copy, which replaces a symlink rather than
-# writing through it. Anything but a regular file is left alone. Glasshouse
-# keeps these copies the same way and with the same content, so the two agree.
+# we cd into it and check that we landed where we meant to, and rename a fresh
+# copy over the old one, which replaces a symlink rather than writing through
+# it. Anything but a regular file is left alone. Glasshouse keeps these copies
+# the same way and with the same content, so the two agree.
 JAIL_ROOT="/var/palm/jail"
 JAIL_HOSTS_SRC="/etc/hosts"
 
+# The copy is written in a directory only we can enter: written in the app's etc, the app could swap it for a symlink between our writes.
 jail_hosts_sync() {
     (
         j_n=0
         j_root="$(cd -P "$JAIL_ROOT" 2>/dev/null && pwd -P)" || { echo 0; exit 0; }
         [ -f "$JAIL_HOSTS_SRC" ] || { echo 0; exit 0; }
+        j_stage="$j_root/.lifesgoodwithoutspying-stage"
+        private_dir "$j_stage" || { echo 0; exit 0; }
         for j_etc in "$j_root"/*/etc; do
             cd -P "$j_etc" 2>/dev/null || continue
             [ "$(pwd -P)" = "$j_etc" ] || continue
             [ -f hosts ] && [ ! -L hosts ] || continue
-            j_tmp="$(mktemp .hosts.XXXXXX 2>/dev/null)" || continue
-            if cat "$JAIL_HOSTS_SRC" > "$j_tmp" && chmod 644 "$j_tmp" && mv -f "$j_tmp" hosts; then
-                j_n=$((j_n + 1))
-            else
-                rm -f "$j_tmp"
-            fi
+            jail_hosts_replace "$j_stage" && j_n=$((j_n + 1))
         done
         echo "$j_n"
     )
+}
+
+# Replace ./hosts with a copy staged in $1: a hard link never follows a symlink or copies across disks, and the rename stays in one directory.
+jail_hosts_replace() {
+    r_tmp="$(mktemp "$1/hosts.XXXXXX" 2>/dev/null)" || return 1
+    r_link=".hosts.lifesgoodwithoutspying.$$"
+    r_ok=1
+    if cat "$JAIL_HOSTS_SRC" > "$r_tmp" && chmod 644 "$r_tmp" &&
+        ln "$r_tmp" "$r_link" 2>/dev/null; then
+        mv -f "$r_link" hosts 2>/dev/null && r_ok=0
+        [ "$r_ok" -eq 0 ] || rm -f "$r_link"
+    fi
+    rm -f "$r_tmp"
+    return "$r_ok"
 }
 
 # AirPlay and the SDP block (#66). The first AirPlay session after each
@@ -280,7 +336,10 @@ mfi_flag_hold() {
     [ -L "$MFI_FLAG" ] && return 1
     # A plain file is airplay's own flag for this power cycle.
     [ -f "$MFI_FLAG" ] && rm -f "$MFI_FLAG"
-    mkdir -p "$MFI_FLAG" 2>/dev/null && [ ! -L "$MFI_FLAG" ] || return 1
+    mkdir "$MFI_FLAG" 2>/dev/null
+    # Only a directory we own: in another user's, the entry below could be swapped for a symlink.
+    [ -d "$MFI_FLAG" ] && [ ! -L "$MFI_FLAG" ] || return 1
+    [ "$(ls -ldn "$MFI_FLAG" 2>/dev/null | awk '{ print $3 }')" = "$(id -u)" ] || return 1
     touch "$MFI_FLAG/lifesgoodwithoutspying"
 }
 
@@ -922,14 +981,16 @@ stub_count() {
 ANSWERED_SERVICES="com.webos.service.admanager com.webos.service.voiceconductor com.webos.service.voiceinput"
 # Token of the current worker for a service, as "<prefix>.<service>"; removing it
 # stops the worker. Companion .pid and .err files sit beside it.
-ANSWER_PREFIX="/tmp/lifesgoodwithoutspying.answer"
+ANSWER_PREFIX="$RUN_DIR/lifesgoodwithoutspying.answer"
+# Claimant apps read "<prefix>.<service>.pid" here; root only ever replaces it by rename and never reads it back.
+ANSWER_PUBLIC_PREFIX="/tmp/lifesgoodwithoutspying.answer"
 # A service whose name another app answers for, as "<prefix>.<service>", holding
 # "<pid> <start time> <app id>": the pid of the process answering and its start
 # time, field 22 of /proc/<pid>/stat. Our stand-in steps aside while that
 # process lives and the user allows the app's claim (see exception_entries), and
 # comes back by itself after. The real executable stays stubbed either way, so a
 # claim can only replace the stand-in, never bring LG's service back. To claim:
-# write the file, then kill the pid in the "<ANSWER_PREFIX>.<service>.pid" file.
+# write the file, then kill the pid in the "<ANSWER_PUBLIC_PREFIX>.<service>.pid" file.
 ANSWER_CLAIM_PREFIX="/tmp/lifesgoodwithoutspying.claim"
 # A run this long counts as working, and clears the count of failed runs.
 ANSWER_HEALTHY_SECONDS=60
@@ -1024,6 +1085,7 @@ answer_start() {
                 </dev/null >/dev/null 2>"$a_file.err" &
             a_pid=$!
             echo "$a_pid" > "$a_file.pid"
+            printf '%s\n' "$a_pid" | atomic_write "$ANSWER_PUBLIC_PREFIX.$a_service.pid"
             # answer_stop removes the token and then reads the pid, so either
             # it sees this pid or this sees the token gone. Checking only before
             # the start could leave a stub holding the name of a restored service.
@@ -1056,22 +1118,24 @@ answer_stop() {
     a_file="$ANSWER_PREFIX.$1"
     rm -f "$a_file"
     answer_running "$1" && kill -KILL "$a_pid" 2>/dev/null
-    rm -f "$a_file.pid" "$a_file.err"
+    rm -f "$a_file.pid" "$a_file.err" "$ANSWER_PUBLIC_PREFIX.$1.pid"
     return 0
 }
 
 # Print "<pid> <exe-path>" for every process in one pass. readlink/grep per pid
 # costs hundreds of forks, which is seconds slow on a TV this busy.
+# The link name never has spaces but the target can hold anything, " -> " included, so split at the first arrow only.
 proc_exe_table() {
     ls -l /proc/[0-9]*/exe 2>/dev/null | awk '
         {
-            target = ""
-            pid_field = ""
-            for (i = 1; i <= NF; i++) {
-                if ($i == "->") target = $(i + 1)
-                else if ($i ~ /^\/proc\/[0-9]+\/exe$/) pid_field = $i
-            }
-            if (target == "" || pid_field == "") next
+            arrow = index($0, " -> ")
+            if (arrow == 0) next
+            n = split(substr($0, 1, arrow - 1), head, " ")
+            pid_field = head[n]
+            if (pid_field !~ /^\/proc\/[0-9]+\/exe$/) next
+            target = substr($0, arrow + 4)
+            sub(/ \(deleted\)$/, "", target)
+            if (target == "") next
             sub(/^\/proc\//, "", pid_field)
             sub(/\/exe$/, "", pid_field)
             print pid_field, target
@@ -1220,7 +1284,7 @@ luna_call() {
     command -v luna-send >/dev/null 2>&1 || return 1
     reply="$(bounded luna-send -n 1 -f "$1" "$2" </dev/null 2>/dev/null)"
     if [ -z "$reply" ] && command -v script >/dev/null 2>&1; then
-        reply="$(bounded script -q -c "luna-send -n 1 -f $1 '$2'" \
+        reply="$(bounded script -q -c "luna-send -n 1 -f $(shell_quote "$1") $(shell_quote "$2")" \
             /dev/null </dev/null 2>/dev/null)"
     fi
     [ -n "$reply" ] || return 1
