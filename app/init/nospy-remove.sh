@@ -11,8 +11,14 @@ echo "==== remove $(date) ===="
 
 # A delayed worker must not modify the sink after protection is disabled.
 pending_hosts_cancel
-rm -f "$NTP_TOKEN"
-rm -f "$DNS_RETRY_TOKEN"
+legacy_tmp_cleanup
+# RUN_DIR is only touched once it checks out as ours; disabling still proceeds either way.
+if run_dir_ready; then
+    rm -f "$NTP_TOKEN"
+    rm -f "$DNS_RETRY_TOKEN"
+else
+    echo "[-] $STATE_DIR is not private to root; skipping runtime tokens"
+fi
 
 DNS_FILTER_INIT="$DIR/nospy-dns-filter.sh"
 DNS_FILTER_STATE="/var/lib/webosbrew/lifesgoodwithoutspying-dns-filter.state"

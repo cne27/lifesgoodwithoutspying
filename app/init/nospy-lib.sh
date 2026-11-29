@@ -1,14 +1,19 @@
 #!/bin/sh
 # lifesgoodwithoutspying shared helpers
 
+# Everything root creates (the hosts sink, .service overrides, state) must not inherit a permissive umask.
+umask 022
+
+STATE_DIR="${NOSPY_STATE_DIR:-/var/lib/webosbrew}"
 CONF="/var/lib/webosbrew/lifesgoodwithoutspying.conf"
 CONF_APPLIED="/var/lib/webosbrew/lifesgoodwithoutspying.conf-applied"
 HOSTS_GEN="/var/lib/webosbrew/lifesgoodwithoutspying.hosts"
 HOSTS_PENDING="/var/lib/webosbrew/lifesgoodwithoutspying.hosts-pending"
 DNS_BLOCKLIST="/var/lib/webosbrew/lifesgoodwithoutspying.dns"
 CLOCK_SYNC_DELAY=60
-# Per-boot state lives here, not loose in /tmp, so no other user can plant a symlink where root writes.
-RUN_DIR="/tmp/lifesgoodwithoutspying.run"
+# Per-boot state lives under root's own state directory: in /tmp any user could squat or race the name.
+RUN_DIR="$STATE_DIR/lifesgoodwithoutspying.run"
+BOOT_ID_SRC="/proc/sys/kernel/random/boot_id"
 # Token of the current NTP clock worker; removing it stops the worker.
 NTP_TOKEN="$RUN_DIR/lifesgoodwithoutspying.ntp"
 # Token of the worker that starts the DNS filter once the network is up.
@@ -27,20 +32,57 @@ private_dir_ok() {
     [ "$3" = "$(id -u)" ]
 }
 
-# Make directory $1, mode 700 and owned by us, moving aside anything else squatting the name.
-private_dir() {
-    p_dir="$1"
-    if [ -e "$p_dir" ] || [ -L "$p_dir" ]; then
-        private_dir_ok "$p_dir" drwx------ && return 0
-        mv -f "$p_dir" "$p_dir.stale.$$" 2>/dev/null || return 1
-    fi
-    mkdir -m 700 "$p_dir" 2>/dev/null || return 1
-    private_dir_ok "$p_dir" drwx------
+# The uid owning path $1, without following a final symlink.
+owner_uid() {
+    o_line="$(ls -ldn "$1" 2>/dev/null)" || return 1
+    set -- $o_line
+    echo "$3"
 }
 
-# Make the runtime directory that only root can enter.
+# Exit 0 if $1 is a real directory we own that neither group nor others can write.
+dir_not_shared() {
+    [ -d "$1" ] && [ ! -L "$1" ] || return 1
+    s_line="$(ls -ldn "$1" 2>/dev/null)" || return 1
+    set -- $s_line
+    case "$1" in
+        ?????w*|????????w*) return 1 ;;
+    esac
+    [ "$3" = "$(id -u)" ]
+}
+
+# Make directory $1 (mode 700, ours) if missing; anything else already at that name is refused, never moved or followed.
+private_dir() {
+    [ -e "$1" ] || [ -L "$1" ] || mkdir -m 700 "$1" 2>/dev/null
+    private_dir_ok "$1" drwx------
+}
+
+boot_id() {
+    cat "$BOOT_ID_SRC" 2>/dev/null || echo unknown
+}
+
+# Make the runtime directory, emptied once per boot; its parent must be ours alone, so nothing in it can be raced.
 run_dir_ready() {
-    private_dir "$RUN_DIR"
+    dir_not_shared "$STATE_DIR" || return 1
+    if private_dir_ok "$RUN_DIR" drwx------ &&
+        [ "$(cat "$RUN_DIR/boot-id" 2>/dev/null)" = "$(boot_id)" ]; then
+        return 0
+    fi
+    rm -rf "$RUN_DIR" 2>/dev/null
+    mkdir -m 700 "$RUN_DIR" 2>/dev/null
+    private_dir_ok "$RUN_DIR" drwx------ || return 1
+    boot_id > "$RUN_DIR/boot-id"
+}
+
+# Move staged file $1 into directory $2 by one rename(2) over $2/<name>: a symlink there is replaced, a directory refuses it, nothing is followed.
+rename_into() {
+    mv -f "$1" "$2/" 2>/dev/null
+}
+
+# Exit 0 if file $1 is on the same filesystem as the current directory: a hard link only succeeds there, so a later mv can never fall back to copying.
+same_fs_as_cwd() {
+    f_probe="$(mktemp -u .lifesgoodwithoutspying-probe.XXXXXX 2>/dev/null)" || return 1
+    ln -n "$1" "$f_probe" 2>/dev/null || return 1
+    rm -f "$f_probe"
 }
 
 # Print $1 single-quoted for a shell command string, with any single quote inside escaped.
@@ -48,11 +90,16 @@ shell_quote() {
     printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
 }
 
-# Write stdin to $1 through a fresh temp file and a rename, so an existing symlink is replaced, never followed.
+# Write stdin to $1 via a private staging directory beside it and rename_into, so whatever sits at $1 is replaced, never followed or entered.
 atomic_write() {
-    w_tmp="$(mktemp "$1.XXXXXX" 2>/dev/null)" || return 1
-    cat > "$w_tmp" && chmod 644 "$w_tmp" && mv -f "$w_tmp" "$1" && return 0
-    rm -f "$w_tmp"
+    w_dir="$(dirname "$1")"
+    w_name="$(basename "$1")"
+    w_stage="$(mktemp -d "$w_dir/.lifesgoodwithoutspying.XXXXXX" 2>/dev/null)" || return 1
+    if cat > "$w_stage/$w_name" && chmod 644 "$w_stage/$w_name" && rename_into "$w_stage/$w_name" "$w_dir"; then
+        rmdir "$w_stage"
+        return 0
+    fi
+    rm -rf "$w_stage"
     return 1
 }
 
@@ -299,23 +346,25 @@ jail_hosts_sync() {
             cd -P "$j_etc" 2>/dev/null || continue
             [ "$(pwd -P)" = "$j_etc" ] || continue
             [ -f hosts ] && [ ! -L hosts ] || continue
-            jail_hosts_replace "$j_stage" && j_n=$((j_n + 1))
+            if jail_hosts_replace "$j_stage"; then
+                j_n=$((j_n + 1))
+            else
+                echo "[-] could not refresh hosts in $j_etc (not on the same filesystem as $j_stage?)" >&2
+            fi
         done
         echo "$j_n"
     )
 }
 
-# Replace ./hosts with a copy staged in $1: a hard link never follows a symlink or copies across disks, and the rename stays in one directory.
+# Replace ./hosts (cwd is the pinned jail etc) with a copy written in a private dir under stage $1, then renamed in by rename_into.
 jail_hosts_replace() {
-    r_tmp="$(mktemp "$1/hosts.XXXXXX" 2>/dev/null)" || return 1
-    r_link=".hosts.lifesgoodwithoutspying.$$"
+    r_dir="$(mktemp -d "$1/r.XXXXXX" 2>/dev/null)" || return 1
     r_ok=1
-    if cat "$JAIL_HOSTS_SRC" > "$r_tmp" && chmod 644 "$r_tmp" &&
-        ln "$r_tmp" "$r_link" 2>/dev/null; then
-        mv -f "$r_link" hosts 2>/dev/null && r_ok=0
-        [ "$r_ok" -eq 0 ] || rm -f "$r_link"
+    if cat "$JAIL_HOSTS_SRC" > "$r_dir/hosts" && chmod 644 "$r_dir/hosts" &&
+        same_fs_as_cwd "$r_dir/hosts"; then
+        rename_into "$r_dir/hosts" . && r_ok=0
     fi
-    rm -f "$r_tmp"
+    rm -rf "$r_dir"
     return "$r_ok"
 }
 
@@ -816,7 +865,8 @@ unbind_ours() {
 stub_mount() {
     key="$1"
     path="$2"
-    [ -f "$path" ] || return 1
+    [ -f "$path" ] && [ ! -L "$path" ] || return 1
+    jail_path_is_literal "$path" || return 1
     s_rc=0
     if mount_is_shown "$path" "/${STUB_FILE##*/}"; then
         s_rc=2
@@ -825,6 +875,16 @@ stub_mount() {
     fi
     echo "$key $path" >> "$STUB_STATE"
     return "$s_rc"
+}
+
+# A jail path must resolve to itself: mount follows symlinks, and an app owning part of its jail could aim one at a host binary.
+jail_path_is_literal() {
+    case "$1" in
+        "$JAIL_ROOT"/*) ;;
+        *) return 0 ;;
+    esac
+    l_root="$(realpath "$JAIL_ROOT" 2>/dev/null)" || return 1
+    [ "$(realpath "$1" 2>/dev/null)" = "$l_root/${1#"$JAIL_ROOT"/}" ]
 }
 
 # Unmount everything stubbed for one category, and its service overrides.
@@ -984,6 +1044,8 @@ ANSWERED_SERVICES="com.webos.service.admanager com.webos.service.voiceconductor 
 ANSWER_PREFIX="$RUN_DIR/lifesgoodwithoutspying.answer"
 # Claimant apps read "<prefix>.<service>.pid" here; root only ever replaces it by rename and never reads it back.
 ANSWER_PUBLIC_PREFIX="/tmp/lifesgoodwithoutspying.answer"
+# Where versions before the private runtime directory kept the worker token.
+LEGACY_ANSWER_PREFIX="/tmp/lifesgoodwithoutspying.answer"
 # A service whose name another app answers for, as "<prefix>.<service>", holding
 # "<pid> <start time> <app id>": the pid of the process answering and its start
 # time, field 22 of /proc/<pid>/stat. Our stand-in steps aside while that
@@ -1022,7 +1084,13 @@ proc_start_time() {
 # wrote the claim, started at the time it gave and running from the app's own
 # folder, so a pid reused after the app exits counts for nothing.
 answer_claimed() {
-    [ -f "$ANSWER_CLAIM_PREFIX.$1" ] && read -r c_pid c_start c_app c_rest < "$ANSWER_CLAIM_PREFIX.$1" || return 1
+    c_file="$ANSWER_CLAIM_PREFIX.$1"
+    [ -f "$c_file" ] && [ ! -L "$c_file" ] || return 1
+    # Bounded and size-capped: the file sits in /tmp, so it can be swapped for a FIFO or grown without end.
+    c_line="$(bounded_for 1 head -c 256 "$c_file" 2>/dev/null | head -n 1)"
+    read -r c_pid c_start c_app c_rest <<EOF
+$c_line
+EOF
     case "$c_pid" in
         ''|*[!0-9]*) return 1 ;;
     esac
@@ -1037,7 +1105,16 @@ answer_claimed() {
         *" $EXCEPT_APP_DIR/$c_app/"*) ;;
         *) return 1 ;;
     esac
+    # A process can write any cmdline, so the claim file, the claimant and the app's folder must also share an owner.
+    c_uid="$(proc_uid "$c_pid")" || return 1
+    [ "$(owner_uid "$c_file")" = "$c_uid" ] && [ "$(owner_uid "$EXCEPT_APP_DIR/$c_app")" = "$c_uid" ] || return 1
     exception_allowed "$c_app" claim "$1"
+}
+
+# The real uid of process $1.
+proc_uid() {
+    u_uid="$(sed -n 's/^Uid:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "/proc/$1/status" 2>/dev/null)"
+    [ -n "$u_uid" ] && echo "$u_uid"
 }
 
 # Exit 0 if the stub for service $1 is running, leaving its pid in a_pid. A pid
@@ -1117,9 +1194,46 @@ answer_start() {
 answer_stop() {
     a_file="$ANSWER_PREFIX.$1"
     rm -f "$a_file"
+    # Before this version the worker's token sat in /tmp; removing it stops a worker left over from an in-place upgrade.
+    rm -f "$LEGACY_ANSWER_PREFIX.$1" "$LEGACY_ANSWER_PREFIX.$1.err"
     answer_running "$1" && kill -KILL "$a_pid" 2>/dev/null
+    for a_stray in $(stand_in_pids "$1"); do
+        kill -KILL "$a_stray" 2>/dev/null
+    done
     rm -f "$a_file.pid" "$a_file.err" "$ANSWER_PUBLIC_PREFIX.$1.pid"
     return 0
+}
+
+# Pids of our own stand-ins for service $1, found from the process table rather than any pid file.
+stand_in_pids() {
+    s_me="$(id -u)"
+    for s_cmd in $(grep -l -F "nospy-luna-stub.js" /proc/[0-9]*/cmdline 2>/dev/null); do
+        s_pid="${s_cmd#/proc/}"
+        s_pid="${s_pid%/cmdline}"
+        [ "$(proc_uid "$s_pid")" = "$s_me" ] || continue
+        case " $(tr '\000' ' ' 2>/dev/null < "$s_cmd") " in
+            *"/nospy-luna-stub.js $1 "*) echo "$s_pid" ;;
+        esac
+    done
+}
+
+# Packages built by older tooling installed init/ and the JS world-writable, and an upgrade keeps existing directory modes.
+# Strip group/other write from our installed tree on every run, and say so if anything there is not ours.
+app_tree_secure() {
+    t_root="$(cd -P "$DIR/.." 2>/dev/null && pwd -P)" || return 1
+    find "$t_root" -xdev \( -type d -o -type f \) \( -perm -020 -o -perm -002 \) -exec chmod go-w {} + 2>/dev/null
+    t_foreign="$(find "$t_root" -xdev ! -user "$(id -u)" 2>/dev/null | head -n 1)"
+    if [ -n "$t_foreign" ]; then
+        echo "[-] $t_foreign under the app folder is not owned by root; uninstall and reinstall the app" >&2
+        return 1
+    fi
+    return 0
+}
+
+# Remove the tokens older versions kept in /tmp, so their background workers exit; unlink never follows a symlink.
+legacy_tmp_cleanup() {
+    rm -f /tmp/lifesgoodwithoutspying.ntp /tmp/lifesgoodwithoutspying.dns-retry \
+        /tmp/lifesgoodwithoutspying.job /tmp/lifesgoodwithoutspying.job-result
 }
 
 # Print "<pid> <exe-path>" for every process in one pass. readlink/grep per pid
@@ -1148,7 +1262,7 @@ pids_for_paths() {
     [ -f "$list" ] || return 0
     proc_exe_table | awk -v list="$list" '
         BEGIN { while ((getline line < list) > 0) want[line] = 1; close(list) }
-        $2 in want { print $1 }'
+        substr($0, index($0, " ") + 1) in want { print $1 }'
 }
 
 # Kill every process whose exact exe path is listed in the given file. This
@@ -1197,7 +1311,7 @@ proc_states() {
     awk -v scan="$scan" -v procs="$tmp.procs" -v exists="$tmp.exists" '
         BEGIN {
             if (scan == "ok")
-                while ((getline line < procs) > 0) { split(line, f, " "); run[f[2]] = 1 }
+                while ((getline line < procs) > 0) run[substr(line, index(line, " ") + 1)] = 1
             while ((getline line < exists) > 0) present[line] = 1
         }
         {
@@ -1224,17 +1338,27 @@ proc_states() {
 # Delete locally buffered ACR / speech-to-text files. Our own scratch files are
 # excluded by name: they live in /tmp and match "voice", so without this a
 # concurrent apply would delete the list a running status call is reading.
+PURGE_BASES="/var/log /tmp /var/run"
+
+# Find residue under $1 and apply the find actions that follow. Directories another user owns are never entered,
+# so none can be swapped for a symlink mid-walk, and only files we own are touched.
+residue_find() {
+    r_base="$1"
+    shift
+    r_me="$(id -u)"
+    find "$r_base" -xdev -maxdepth 3 \( -type d ! -user "$r_me" -prune \) -o \
+        \( -type f -user "$r_me" ! -name 'lifesgoodwithoutspying*' \
+        \( -iname 'acr*' -o -iname '*[._-]acr*' -o -iname '*voice*' -o -iname '*alphonso*' \
+           -o -iname 'stt*' -o -iname '*[._-]stt*' \) "$@" \) 2>/dev/null
+}
+
 purge_residue() {
     total=0
-    for base in /var/log /tmp /var/run; do
+    for base in $PURGE_BASES; do
         [ -d "$base" ] || continue
-        n="$(find "$base" -maxdepth 3 -type f ! -name 'lifesgoodwithoutspying*' \
-            \( -iname '*acr*' -o -iname '*voice*' -o -iname '*alphonso*' -o -iname '*stt*' \) \
-            2>/dev/null | wc -l)"
+        n="$(residue_find "$base" -print | wc -l)"
         [ "$n" -gt 0 ] || continue
-        find "$base" -maxdepth 3 -type f ! -name 'lifesgoodwithoutspying*' \
-            \( -iname '*acr*' -o -iname '*voice*' -o -iname '*alphonso*' -o -iname '*stt*' \) \
-            -exec rm -f {} + 2>/dev/null
+        residue_find "$base" -exec rm -f {} +
         total=$((total + n))
     done
     if [ "$total" -gt 0 ]; then

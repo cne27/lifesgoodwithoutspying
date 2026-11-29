@@ -1,10 +1,10 @@
 {
-  "id": "ooo.lew.lifesgoodwithoutspying",
+  "id": "dev.celliott.lifesgoodwithoutspying",
   "version": "0.12.3",
   "vendor": "lew",
   "type": "web",
   "main": "index.html",
-  "title": "Life's Good Without Spying",
+  "title": "Life's Good Without Spying (Hardened)",
   "icon": "icon.png",
   "largeIcon": "largeIcon.png",
   "resolution": "1920x1080"

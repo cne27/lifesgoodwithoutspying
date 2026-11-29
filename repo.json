@@ -1,12 +1,12 @@
 {
   "packages": [
     {
-      "id": "ooo.lew.lifesgoodwithoutspying",
-      "title": "Life's Good Without Spying",
+      "id": "dev.celliott.lifesgoodwithoutspying",
+      "title": "Life's Good Without Spying (Hardened)",
       "shortDescription": "<p>Switches off LG TV surveillance: ads, ACR and voice capture.</p>",
-      "fullDescriptionUrl": "https://raw.githubusercontent.com/lewisdoesstuff/lifesgoodwithoutspying/main/description.html",
-      "iconUri": "https://raw.githubusercontent.com/lewisdoesstuff/lifesgoodwithoutspying/main/app/largeIcon.png",
-      "manifestUrl": "https://github.com/lewisdoesstuff/lifesgoodwithoutspying/releases/latest/download/ooo.lew.lifesgoodwithoutspying.manifest.json",
+      "fullDescriptionUrl": "https://raw.githubusercontent.com/cne27/lifesgoodwithoutspying/main/description.html",
+      "iconUri": "https://raw.githubusercontent.com/cne27/lifesgoodwithoutspying/main/app/largeIcon.png",
+      "manifestUrl": "https://github.com/cne27/lifesgoodwithoutspying/releases/latest/download/dev.celliott.lifesgoodwithoutspying.manifest.json",
       "requirements": {
         "webosRelease": ">=4.4"
       }

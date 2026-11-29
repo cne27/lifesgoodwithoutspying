@@ -778,8 +778,24 @@ nat_on() {
         nat_off || true
         die "cannot install DNS divert"
     }
+    # Best effort: the fixed upstream socket listens on every interface, so drop anything not from the resolver.
+    if iptables -I INPUT -p udp --dport "$HELPER_UPSTREAM_SPORT" ! -s "$UPSTREAM" -j DROP 2>/dev/null; then
+        log "only $UPSTREAM may reach the helper's upstream port $HELPER_UPSTREAM_SPORT"
+    else
+        log "could not restrict the helper's upstream port (no filter table); relying on reply checks"
+    fi
     NAT_STARTED=1
     log "DNS divert active: outbound UDP/TCP port 53 diverted to $HELPER_ADDRESS:$HELPER_PORT; helper upstream pins UDP source port $HELPER_UPSTREAM_SPORT and rotates TCP source ports $HELPER_UPSTREAM_TCP_PORT_START:$HELPER_UPSTREAM_TCP_PORT_END"
+}
+
+# Remove our INPUT guard on the upstream port, found by shape so it goes even without saved state.
+upstream_port_guard_off() {
+    iptables -S INPUT 2>/dev/null |
+        grep -E -- "-p udp .*--dport $HELPER_UPSTREAM_SPORT .*-j DROP" |
+        sed -n 's/.*! -s \([0-9.]*\)\/32.*/\1/p' |
+        while read -r guard_address; do
+            iptables -D INPUT -p udp --dport "$HELPER_UPSTREAM_SPORT" ! -s "$guard_address" -j DROP 2>/dev/null || true
+        done
 }
 
 # Finds the upstream exemption by shape (a destination-only ACCEPT for port 53)
@@ -796,6 +812,7 @@ nat_upstream_off() {
 
 nat_off() {
     nat_upstream_off
+    upstream_port_guard_off
     iptables -t nat -D OUTPUT -p udp --dport 53 -m udp --sport "$HELPER_UPSTREAM_SPORT" -j ACCEPT 2>/dev/null || true
     iptables -t nat -D OUTPUT -p tcp --dport 53 -m tcp --sport "$HELPER_UPSTREAM_TCP_PORT_START:$HELPER_UPSTREAM_TCP_PORT_END" -j ACCEPT 2>/dev/null || true
     iptables -t nat -D OUTPUT -p udp --dport 53 -j DNAT --to-destination "$HELPER_ADDRESS:$HELPER_PORT" 2>/dev/null || true

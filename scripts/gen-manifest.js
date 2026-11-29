@@ -5,14 +5,15 @@
 const fs = require('fs');
 const crypto = require('crypto');
 
-const REPO = 'https://github.com/lewisdoesstuff/lifesgoodwithoutspying';
-
 const ipkPath = process.argv[2];
 const tag = process.argv[3];
-if (!ipkPath || !tag) {
-  console.error('usage: gen-manifest.js <ipk-path> <release-tag>');
+// The building repo (GITHUB_REPOSITORY in Actions), so a fork's manifest never points at someone else's release.
+const repoName = process.env.GITHUB_REPOSITORY;
+if (!ipkPath || !tag || !/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/.test(repoName || '')) {
+  console.error('usage: GITHUB_REPOSITORY=<owner>/<repo> gen-manifest.js <ipk-path> <release-tag>');
   process.exit(2);
 }
+const REPO = 'https://github.com/' + repoName;
 
 const appinfo = JSON.parse(fs.readFileSync('app/appinfo.json', 'utf8'));
 const bytes = fs.readFileSync(ipkPath);

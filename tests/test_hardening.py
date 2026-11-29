@@ -67,35 +67,103 @@ class PrivateDirTest(unittest.TestCase):
         self.assertEqual(self.make(), 0)
         self.assertTrue((self.dir / "keep").exists())
 
-    def test_a_squatting_symlink_is_moved_aside_not_followed(self):
+    def test_a_squatting_symlink_is_refused_and_not_followed(self):
         target = self.root / "elsewhere"
         target.mkdir()
         self.dir.symlink_to(target)
-        self.assertEqual(self.make(), 0)
-        self.assertFalse(self.dir.is_symlink())
-        self.assertTrue(target.is_dir())
+        self.assertNotEqual(self.make(), 0)
+        self.assertTrue(self.dir.is_symlink())
         self.assertEqual(list(target.iterdir()), [])
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["elsewhere", "run"])
 
-    def test_a_loose_directory_is_replaced(self):
-        self.dir.mkdir(mode=0o777)
+    def test_a_loose_directory_is_refused(self):
+        self.dir.mkdir()
         os.chmod(self.dir, 0o777)
-        self.assertEqual(self.make(), 0)
-        self.assertEqual(self.dir.stat().st_mode & 0o777, 0o700)
+        self.assertNotEqual(self.make(), 0)
+        self.assertEqual(self.dir.stat().st_mode & 0o777, 0o777)
+
+
+class RunDirTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state = Path(tmp.name) / "state"
+        self.state.mkdir()
+        os.chmod(self.state, 0o755)
+        self.boot = Path(tmp.name) / "boot_id"
+        self.boot.write_text("boot-1\n", encoding="utf-8")
+        self.run_dir = self.state / "lifesgoodwithoutspying.run"
+
+    def ready(self):
+        return sh('BOOT_ID_SRC="$B"\nrun_dir_ready', NOSPY_STATE_DIR=str(self.state), B=str(self.boot)).returncode
+
+    def test_made_private_and_kept_within_a_boot(self):
+        self.assertEqual(self.ready(), 0)
+        self.assertEqual(self.run_dir.stat().st_mode & 0o777, 0o700)
+        (self.run_dir / "token").write_text("x", encoding="utf-8")
+        self.assertEqual(self.ready(), 0)
+        self.assertTrue((self.run_dir / "token").exists())
+
+    def test_emptied_on_a_new_boot(self):
+        self.ready()
+        (self.run_dir / "token").write_text("x", encoding="utf-8")
+        self.boot.write_text("boot-2\n", encoding="utf-8")
+        self.assertEqual(self.ready(), 0)
+        self.assertFalse((self.run_dir / "token").exists())
+
+    def test_a_parent_others_can_write_is_refused(self):
+        os.chmod(self.state, 0o777)
+        self.assertNotEqual(self.ready(), 0)
+        self.assertFalse(self.run_dir.exists())
 
 
 class AtomicWriteTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.dest = self.root / "pidfile"
+
+    def write(self):
+        return sh('printf "123\\n" | atomic_write "$P"', P=str(self.dest))
+
     def test_a_planted_symlink_is_replaced_not_written_through(self):
+        victim = self.root / "victim"
+        victim.write_text("keep\n", encoding="utf-8")
+        self.dest.symlink_to(victim)
+        out = self.write()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(victim.read_text(encoding="utf-8"), "keep\n")
+        self.assertFalse(self.dest.is_symlink())
+        self.assertEqual(self.dest.read_text(encoding="utf-8"), "123\n")
+
+    def test_a_symlink_to_a_directory_is_replaced_not_entered(self):
+        victim = self.root / "victimdir"
+        victim.mkdir()
+        self.dest.symlink_to(victim)
+        out = self.write()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(list(victim.iterdir()), [])
+        self.assertFalse(self.dest.is_symlink())
+        self.assertEqual(self.dest.read_text(encoding="utf-8"), "123\n")
+
+    def test_a_directory_in_the_way_is_refused_not_entered(self):
+        self.dest.mkdir()
+        self.assertNotEqual(self.write().returncode, 0)
+        self.assertEqual(list(self.dest.iterdir()), [])
+        self.assertEqual([p.name for p in self.root.iterdir()], ["pidfile"])
+
+
+class ResidueTest(unittest.TestCase):
+    def test_matches_residue_names_but_not_words_that_contain_them(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            victim = root / "victim"
-            victim.write_text("keep\n", encoding="utf-8")
-            dest = root / "pidfile"
-            dest.symlink_to(victim)
-            out = sh('printf "123\\n" | atomic_write "$P"', P=str(dest))
-            self.assertEqual(out.returncode, 0, out.stderr)
-            self.assertEqual(victim.read_text(encoding="utf-8"), "keep\n")
-            self.assertFalse(dest.is_symlink())
-            self.assertEqual(dest.read_text(encoding="utf-8"), "123\n")
+            for name in ("acr.log", "voice_buf", "stt_cache", "lg-acr.dat", "alphonso.db",
+                         "lasttime.db", "macro.txt", "settings", "lifesgoodwithoutspying.voice"):
+                (root / name).write_text("x", encoding="utf-8")
+            out = sh('residue_find "$R" -print', R=str(root))
+            found = sorted(Path(p).name for p in out.stdout.split())
+            self.assertEqual(found, ["acr.log", "alphonso.db", "lg-acr.dat", "stt_cache", "voice_buf"])
 
 
 class JailStagingTest(unittest.TestCase):

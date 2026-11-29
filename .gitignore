@@ -1,4 +1,7 @@
 dist/
+dist-rebuild/
+dist-verify/
+dist-artifact/
 *.ipk
 .DS_Store
 node_modules/

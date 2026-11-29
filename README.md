@@ -1,6 +1,13 @@
 # Life's Good Without Spying
 
-[![build](https://github.com/lewisdoesstuff/lifesgoodwithoutspying/actions/workflows/build.yml/badge.svg)](https://github.com/lewisdoesstuff/lifesgoodwithoutspying/actions/workflows/build.yml)
+[![build](https://github.com/cne27/lifesgoodwithoutspying/actions/workflows/build.yml/badge.svg)](https://github.com/cne27/lifesgoodwithoutspying/actions/workflows/build.yml)
+
+> [!NOTE]
+> This is a hardened fork of [lewisdoesstuff/lifesgoodwithoutspying](https://github.com/lewisdoesstuff/lifesgoodwithoutspying):
+> safer root file handling, an npm-free reproducible packager, SHA-pinned CI and signed release provenance.
+> It installs as its own app, `dev.celliott.lifesgoodwithoutspying`, so the official repository's updates of the
+> original can never replace it. Both apps share the same state files and boot hook, so never run them together:
+> if the original is installed, select **Disable protection** in it, uninstall it, and reboot before installing this one.
 
 A webOS homebrew app that switches off the surveillance stack on rooted LG
 TVs: ad delivery, Automatic Content Recognition, and always-on voice capture.
@@ -128,21 +135,45 @@ hook symlink and ConnMan's IPv6 setting (if **Turn off IPv6** was enabled).
 
 ## Build and manual install
 
-Building requires `ares-package`
-([setup](https://www.webosbrew.org/develop/guides/env-setup)), `rsvg-convert`
-for icons, and `bun` for the DNS filter bundle:
+Building needs `bun` (the version in `dns-filter/package.json`) and `node` for
+the DNS filter bundle, plus `git`, GNU `tar`, `gzip` and `jq`; no npm packaging
+tool is involved, and only tracked files under `app/` are packaged:
 
 ```sh
 ./build.sh
 ```
 
-This writes the `.ipk` and its SHA-256 checksum to `dist/`. With the TV
+This writes the `.ipk` and its SHA-256 checksum to `dist/`. The build is
+reproducible: building the same commit again gives the same bytes, so you can
+check a release against your own build. `RENDER_ICONS=1 ./build.sh` regenerates
+the icons with `rsvg-convert` first.
+
+### Verifying a release
+
+Each release carries a `SHA256SUMS` file and a Sigstore build attestation tying
+the `.ipk` to the workflow, tag and commit that built it. Pin all three when you
+check it:
+
+```sh
+gh attestation verify dev.celliott.lifesgoodwithoutspying.ipk \
+  --repo cne27/lifesgoodwithoutspying \
+  --signer-workflow cne27/lifesgoodwithoutspying/.github/workflows/build.yml \
+  --source-ref refs/tags/vX.Y.Z
+sha256sum -c SHA256SUMS
+```
+
+The attestation protects installs you check by hand. The Homebrew Channel's own
+updater only compares the `.ipk` with the hash in the release manifest, so for
+the strongest guarantee rebuild the tag yourself and compare hashes, then
+install that file.
+
+With the TV
 reachable over SSH, sideload it with `ares-install <device> dist/*.ipk`, or
 copy the `.ipk` to `/tmp` on the TV and install as root:
 
 ```sh
 luna-send -i -f luna://com.webos.appInstallService/dev/install \
-  '{"id":"ooo.lew.lifesgoodwithoutspying","ipkUrl":"/tmp/app.ipk","subscribe":true}'
+  '{"id":"dev.celliott.lifesgoodwithoutspying","ipkUrl":"/tmp/app.ipk","subscribe":true}'
 ```
 
 Run that over `ssh -tt` (the TV's `luna-send` only prints to a TTY) and wrap it
@@ -201,7 +232,10 @@ exception on TVs with split Magic Remote capture).
   22 of `/proc/<pid>/stat`), then kill the PID in
   `/tmp/lifesgoodwithoutspying.answer.<service>.pid`. The stand-in yields while
   that process runs from the app's folder and resumes once it exits. The real
-  LG binary stays stubbed.
+  LG binary stays stubbed. The claim file, the claiming process and the app's
+  folder must all belong to the same user. Before killing, check that the pid
+  file is owned by root and that the pid's `/proc/<pid>/cmdline` contains
+  `nospy-luna-stub.js`, since `/tmp` is shared.
 
 On webOS 5.4, `voiceinput` passes audio to a local socket and makes no network
 calls of its own. Homebrew runs as root, so this mechanism relies on apps

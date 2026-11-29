@@ -45,9 +45,12 @@ def fake_iptables(tmp, rc, stderr=""):
 def ctl_set(key, rc, stderr):
     """Run "nospy-ctl.sh set <key> on" with a fake iptables."""
     with tempfile.TemporaryDirectory() as tmp:
+        state = Path(tmp) / "state"
+        state.mkdir(mode=0o755)
+        env = dict(fake_iptables(tmp, rc, stderr), NOSPY_STATE_DIR=str(state))
         return subprocess.run(
             [os.environ.get("TEST_SHELL", "sh"), str(CTL), "set", key, "on"],
-            env=fake_iptables(tmp, rc, stderr), capture_output=True, text=True,
+            env=env, capture_output=True, text=True,
         )
 
 

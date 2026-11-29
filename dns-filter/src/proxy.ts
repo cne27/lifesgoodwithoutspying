@@ -40,6 +40,7 @@ interface PendingUdp {
   clientId: number;
   query: Buffer;
   parsed: DnsQuery;
+  question: Buffer;
   timer: any;
 }
 
@@ -291,11 +292,13 @@ export class DnsFilterProxy {
 
     const forwarded = copyBuffer(message);
     forwarded.writeUInt16BE(upstreamId, 0);
+    randomizeNameCase(forwarded, 12);
     const pending: PendingUdp = {
       client: { address: remote.address, port: remote.port },
       clientId: message.readUInt16BE(0),
       query: message,
       parsed: parsed,
+      question: copyBuffer(forwarded.slice(12, parsed.questionEnd)),
       timer: null,
     };
     this.pendingUdp.set(upstreamId, pending);
@@ -358,12 +361,29 @@ export class DnsFilterProxy {
     if (!responseMatches(message, pending.query)) return;
     this.pendingUdp.delete(upstreamId);
     clearTimeout(pending.timer);
+    // The reply must echo our random name case; if it doesn't, ask again over TCP, which an off-path spoofer can't answer.
+    if (!questionCaseMatches(message, pending.question)) {
+      this.log('UDP reply did not echo the 0x20 name case; retrying over TCP: ' + pending.parsed.name);
+      this.answerUdpOverTcp(pending);
+      return;
+    }
     const response = copyBuffer(message);
     response.writeUInt16BE(pending.clientId, 0);
     const udp = this.udp;
     if (udp !== null) {
       this.sendUdpToClient(udp, response, pending.client);
     }
+  }
+
+  private answerUdpOverTcp(pending: PendingUdp): void {
+    this.forwardTcp(pending.query, (response: Buffer | null) => {
+      const udp = this.udp;
+      if (response === null || udp === null) {
+        this.sendUdpFailure(pending.query, pending.parsed, pending.client);
+        return;
+      }
+      this.sendUdpToClient(udp, response, pending.client);
+    });
   }
 
   private sendUdp(message: Buffer, port: number, address: string): void {
@@ -717,6 +737,39 @@ function asError(value: any): Error {
     return value;
   }
   return new Error(String(value));
+}
+
+// Flip the case of each letter in the uncompressed name at offset, at random (DNS 0x20); stops at a compression pointer.
+function randomizeNameCase(message: Buffer, offset: number): void {
+  let cursor = offset;
+  while (cursor < message.length) {
+    const length = message[cursor];
+    if (length === 0 || (length & 0xc0) !== 0) {
+      return;
+    }
+    const bits = randomBytes(length);
+    for (let i = 1; i <= length && cursor + i < message.length; i += 1) {
+      const byte = message[cursor + i];
+      const isLetter = (byte >= 0x41 && byte <= 0x5a) || (byte >= 0x61 && byte <= 0x7a);
+      if (isLetter) {
+        message[cursor + i] = (bits[i - 1] & 1) === 1 ? (byte | 0x20) : (byte & 0xdf);
+      }
+    }
+    cursor += length + 1;
+  }
+}
+
+// Exit true if the response's question section is byte-identical to what we sent, case included.
+function questionCaseMatches(response: Buffer, question: Buffer): boolean {
+  if (response.length < 12 + question.length) {
+    return false;
+  }
+  for (let i = 0; i < question.length; i += 1) {
+    if (response[12 + i] !== question[i]) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function responseMatches(response: Buffer, query: Buffer): boolean {

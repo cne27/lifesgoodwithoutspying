@@ -542,6 +542,34 @@ describe('DnsFilterProxy', () => {
       await stopProxy(proxy); await closeSocket(client); await closeSocket(upstream.socket);
     }
   });
+  it('does not trust a UDP reply that drops the 0x20 name case, and falls back to TCP', async () => {
+    const upstream = await listenSilentUpstream();
+    const proxy = new DnsFilterProxy({
+      listenAddress: '127.0.0.1', listenPort: 0,
+      upstream: {host: '127.0.0.1', port: upstream.port},
+      blocklistPath: 'unused', blocklistFormat: 'domains', timeoutMs: 200, logBlocked: false,
+    }, new Blocklist([]));
+    // A resolver (or forger) that answers with the name lowercased instead of echoing our random case.
+    upstream.socket.on('message', (query, remote) => {
+      const response = Buffer.from(query); response.writeUInt16BE(0x8180, 2);
+      for (let i = 12; i < response.length - 4; i += 1) {
+        if (response[i] >= 0x41 && response[i] <= 0x5a) response[i] |= 0x20;
+      }
+      upstream.socket.send(response, remote.port, remote.address);
+    });
+    const client = dgram.createSocket('udp4');
+    try {
+      await startProxy(proxy);
+      // A long all-letter name: the chance every letter came out lowercase anyway is 2^-26.
+      const reply = await sendQuery(client, proxy.getListenPort(), queryFor('abcdefghijklm.nopqrstuvwxyz.test', 45));
+      // No TCP upstream listens here, so the fallback ends in SERVFAIL rather than the untrusted UDP answer.
+      expect(reply.readUInt16BE(2) & 15).toBe(2);
+      expect(upstream.queries).toHaveLength(1);
+      expect(upstream.queries[0].toString('latin1')).not.toContain('abcdefghijklm');
+    } finally {
+      await stopProxy(proxy); await closeSocket(client); await closeSocket(upstream.socket);
+    }
+  });
   it('rejects a TCP response with the right ID but a different question', async () => {
     const upstream = await listenTcpUpstream(false, true);
     const proxy = new DnsFilterProxy({

@@ -4,7 +4,7 @@
 'use strict';
 
 window.nospyTv = function (log, isActive) {
-    var APP_ID = 'ooo.lew.lifesgoodwithoutspying';
+    var APP_ID = 'dev.celliott.lifesgoodwithoutspying';
     var HBC = 'luna://org.webosbrew.hbchannel.service';
     // Older webOS engines (Chromium 53 and earlier) let an unreferenced
     // PalmServiceBridge be collected while its call is in flight, and the reply

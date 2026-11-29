@@ -6,37 +6,50 @@ on:
     tags: ['v*']
   pull_request:
 
+# Read-only by default; only the release job asks for more.
+permissions:
+  contents: read
+
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
+      # Every action is pinned to a full commit SHA, so a moved or hijacked tag cannot change what runs.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          node-version: 20
+          persist-credentials: false
 
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version-file: dns-filter/package.json
-
-      - name: Install ares CLI
-        run: npm install -g @webos-tools/cli
-
-      - name: Install icon renderer
-        run: sudo apt-get update && sudo apt-get install -y librsvg2-bin
+      # Bun comes from its release zip checked against a pinned hash: no setup action, no shared cache to poison.
+      - name: Install Bun
+        run: scripts/ci-install-bun.sh
 
       - name: Syntax checks
         run: |
-          for f in app/*.js app/init/nospy-luna-stub.js; do node --check "$f"; done
-          for f in app/init/*.sh; do sh -n "$f"; done
+          node --version
+          for f in app/*.js app/init/nospy-luna-stub.js app/init/nospy-ntp.js; do node --check "$f"; done
+          for f in app/init/*.sh scripts/*.sh; do bash -n "$f"; done
           sh -n dns-filter/scripts/tv-handoff.sh
-
-      - name: Domain selection regression tests
-        run: python3 -m unittest discover -s tests -v
 
       - name: Build IPK
         run: ./build.sh
+
+      # A second build from scratch must give the same bytes, so anyone can rebuild a release and compare hashes.
+      - name: Reproducibility check
+        run: |
+          ./build.sh dist-rebuild
+          sha256sum dist/*.ipk dist-rebuild/*.ipk
+          cmp dist/*.ipk dist-rebuild/*.ipk
+
+      # Uploaded before any test runs, so no test code can touch the bytes that ship.
+      - name: Upload IPK
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ipk
+          path: dist/*.ipk
+          if-no-files-found: error
+
+      - name: Domain selection regression tests
+        run: python3 -m unittest discover -s tests -v
 
       - name: DNS unit tests
         run: cd dns-filter && bun test
@@ -58,51 +71,98 @@ jobs:
           8.12.0 3df19b748ee2b6dfe3a03448ebc6186a3a86aeab557018d77a0f7f3314594ef6
           EOF
 
-      - name: Upload IPK
-        uses: actions/upload-artifact@v4
+  # Read-only gate for tags: the tag must be a plain version that matches the app, sit on main, and rebuild to the same bytes.
+  verify:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Tag matches the app version and is on main
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "tag $TAG is not vX.Y.Z" >&2; exit 1; }
+          version="$(jq -r .version app/appinfo.json)"
+          [ "$TAG" = "v$version" ] || { echo "tag $TAG does not match appinfo version $version" >&2; exit 1; }
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "tag $TAG is not on main" >&2; exit 1; }
+
+      - name: Install Bun
+        run: scripts/ci-install-bun.sh
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: ipk
-          path: dist/*.ipk
+          path: dist-artifact
+
+      # An independent second build must match the artifact the release will publish.
+      - name: Rebuild and compare
+        run: |
+          ./build.sh dist-verify
+          sha256sum dist-artifact/*.ipk dist-verify/*.ipk
+          cmp dist-artifact/*.ipk dist-verify/*.ipk
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
-    runs-on: ubuntu-latest
+    needs: verify
+    runs-on: ubuntu-24.04
+    # Set required reviewers on this environment (Settings > Environments) so publishing needs a human approval.
+    environment: release
     permissions:
       contents: write
+      id-token: write
+      attestations: write
+    env:
+      TAG: ${{ github.ref_name }}
     steps:
-      # --generate-notes shells out to git, so this needs the full history.
-      - uses: actions/checkout@v4
+      # Full history and tags, to tell whether this is the highest version.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
+          persist-credentials: false
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: ipk
           path: dist
 
       # The manifest must describe these exact bytes, so generate it here
       # from the built artifact (a committed copy would go stale every build).
-      - name: Generate manifest and stable asset names
+      - name: Generate manifest, stable asset names and checksums
         run: |
           IPK=$(ls dist/*.ipk)
-          ID=$(node -e "console.log(JSON.parse(require('fs').readFileSync('app/appinfo.json')).id)")
-          node scripts/gen-manifest.js "$IPK" "${{ github.ref_name }}" > "dist/${ID}.manifest.json"
+          ID=$(jq -r .id app/appinfo.json)
+          node scripts/gen-manifest.js "$IPK" "$TAG" > "dist/${ID}.manifest.json"
           cp "$IPK" "dist/${ID}.ipk"
-          cat "dist/${ID}.manifest.json"
+          rm "$IPK"
+          (cd dist && sha256sum "${ID}.ipk" "${ID}.manifest.json" > SHA256SUMS)
+          cat "dist/${ID}.manifest.json" dist/SHA256SUMS
 
+      # Sigstore-signed provenance tying the files to this workflow, tag and commit (see "Verifying a release" in the README).
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.ipk
+            dist/*.manifest.json
+
+      # Releases are immutable, and only the highest version becomes "latest", which is what TVs follow.
       - name: Publish release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          ls -la dist/
-          ID=$(node -e "console.log(JSON.parse(require('fs').readFileSync('app/appinfo.json')).id)")
-          if gh release view "${{ github.ref_name }}" >/dev/null 2>&1; then
-            gh release upload "${{ github.ref_name }}" "dist/${ID}.ipk" "dist/${ID}.manifest.json" --clobber
-          else
-            gh release create "${{ github.ref_name }}" "dist/${ID}.ipk" "dist/${ID}.manifest.json" --title "${{ github.ref_name }}" --generate-notes
+          ID=$(jq -r .id app/appinfo.json)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release $TAG already exists; refusing to replace its assets" >&2
+            exit 1
           fi
+          highest="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1)"
+          latest=false
+          [ "$TAG" = "$highest" ] && latest=true
+          gh release create "$TAG" "dist/${ID}.ipk" "dist/${ID}.manifest.json" dist/SHA256SUMS \
+            --title "$TAG" --generate-notes --latest="$latest"

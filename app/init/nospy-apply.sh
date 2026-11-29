@@ -15,6 +15,13 @@ log_trim "$LOG"
 
 exec >>"$LOG" 2>&1
 echo "==== apply $(date) ===="
+app_tree_secure
+legacy_tmp_cleanup
+# Checked before the settings are recorded as applied, so a refused run never shows as current.
+if ! run_dir_ready; then
+    echo "[-] $STATE_DIR is not private to root, or $RUN_DIR could not be made; nothing applied"
+    exit 1
+fi
 # Record the settings this run applies. Saving a toggle does not apply it, so
 # status compares this copy with the saved settings to report pending changes.
 cat "$CONF" > "$CONF_APPLIED" 2>/dev/null || : > "$CONF_APPLIED"
@@ -24,10 +31,6 @@ exception_load
 BLOCKDIR="$DIR/blocklist.d"
 DNS_FILTER_INIT="$DIR/nospy-dns-filter.sh"
 DNS_FILTER_STATE="/var/lib/webosbrew/lifesgoodwithoutspying-dns-filter.state"
-if ! run_dir_ready; then
-    echo "[-] cannot create the private runtime directory $RUN_DIR; nothing applied"
-    exit 1
-fi
 DOMAINS_TMP="$RUN_DIR/lifesgoodwithoutspying.domains.$$"
 KEYS_TMP="$RUN_DIR/lifesgoodwithoutspying.keys.$$"
 UNITS_TMP="$RUN_DIR/lifesgoodwithoutspying.units.$$"
@@ -73,6 +76,16 @@ collect_domains() {
         [ -f "$BLOCKDIR/$file" ] || continue
         grep -v '^[[:space:]]*#' "$BLOCKDIR/$file" | grep -v '^[[:space:]]*$'
     done < "$KEYS_TMP" | awk '!seen[$0]++'
+}
+
+# Exit 0 if an enabled category other than the held-back SDP list should contribute domains straight away.
+immediate_domains_expected() {
+    domain_keys > "$KEYS_TMP" || return 0
+    while IFS= read -r e_key; do
+        [ "$e_key" = domains.sdp ] && ! is_on clock.ntp && continue
+        is_on "$e_key" && return 0
+    done < "$KEYS_TMP"
+    return 1
 }
 
 mount_generated_hosts() {
@@ -247,9 +260,14 @@ apply_hosts() {
     foreign="$(grep -c . "$FOREIGN_TMP" 2>/dev/null)"
     [ -n "$foreign" ] || foreign=0
 
-    collect_domains initial > "$DOMAINS_TMP"
+    collect_domains initial > "$DOMAINS_TMP" || { echo "[-] could not write the domain list"; return 1; }
     count="$(grep -c . "$DOMAINS_TMP" 2>/dev/null)"
     [ -n "$count" ] || count=0
+    # A full disk truncates the list silently; with a category on, an empty list is a failure, not "nothing to block".
+    if [ "$count" -eq 0 ] && immediate_domains_expected; then
+        echo "[-] domain list came out empty although a category is on (disk full?); sink not rebuilt"
+        return 1
+    fi
     sdp_pending=0
     is_on domains.sdp && ! is_on clock.ntp && sdp_pending=1
     generation="$(date +%s)-$$"

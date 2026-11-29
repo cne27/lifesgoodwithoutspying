@@ -20,7 +20,7 @@ DIR="$(dirname "$SELF")"
 . "$DIR/nospy-lib.sh"
 
 if ! run_dir_ready; then
-    echo "cannot create the private runtime directory $RUN_DIR" >&2
+    echo "$STATE_DIR is not private to root, or $RUN_DIR could not be made" >&2
     exit 1
 fi
 TMP="$RUN_DIR/lifesgoodwithoutspying.ctl.$$"
@@ -113,7 +113,7 @@ selftest_answering() {
 # disabled. These now start a detached job and return at once; the UI polls
 # "status" for job=running|done|failed and reads "joblog" afterwards.
 #
-# Both files describe jobs of the current boot only, so they live in /tmp: a
+# Both files describe jobs of the current boot only, so they live in RUN_DIR, emptied each boot: a
 # pid saved before a reboot can name an unrelated process after it.
 JOB_STATE="$RUN_DIR/lifesgoodwithoutspying.job"
 JOB_RESULT="$RUN_DIR/lifesgoodwithoutspying.job-result"
@@ -442,9 +442,9 @@ case "$1" in
         echo "  NOTE: a listed admanager is our stand-in if the check above says it is answering."
         echo
         echo "== buffered ACR / voice residue files =="
-        find /var/log /tmp /var/run -maxdepth 3 -type f \
-            \( -iname '*acr*' -o -iname '*voice*' -o -iname '*alphonso*' -o -iname '*stt*' \) \
-            2>/dev/null | wc -l
+        for base in $PURGE_BASES; do
+            [ -d "$base" ] && residue_find "$base" -print
+        done | wc -l
         } 2>&1 | tee "$SELFTEST_LOG.tmp"
         mv "$SELFTEST_LOG.tmp" "$SELFTEST_LOG" 2>/dev/null
         ;;

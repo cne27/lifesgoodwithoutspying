@@ -1,7 +1,7 @@
 // lifesgoodwithoutspying - one-shot SNTP query.
 //
-// Prints the current Unix time in seconds and exits 0, or exits 1 if no server
-// gave a usable answer. Written for every Node the TVs ship (0.12 on webOS 3.x),
+// Prints the current Unix time in seconds and exits 0 once two servers agree, or
+// exits 1 if no two did. Written for every Node the TVs ship (0.12 on webOS 3.x),
 // so ES5 only.
 //
 // Usage: node nospy-ntp.js [server ...]
@@ -12,8 +12,11 @@ var crypto = require('crypto');
 
 var NTP_EPOCH_OFFSET = 2208988800; // seconds from 1900-01-01 to 1970-01-01
 var TIMEOUT_MS = 3000;
-// An answer older than this is a broken server, not the real time.
+// An answer outside this window is a broken or hostile server, not the real time.
 var MIN_SANE = 1767225600; // 2026-01-01
+var MAX_SANE = 2398377600; // 2046-01-01
+// Two independent servers must agree this closely, so one spoofed or poisoned answer cannot set the clock.
+var AGREE_SECONDS = 5;
 
 var servers = process.argv.slice(2);
 if (servers.length === 0)
@@ -66,7 +69,7 @@ function query(server, done) {
         // The 32-bit NTP seconds counter wraps in February 2036.
         if (unix < 0)
             unix += 4294967296;
-        if (unix < MIN_SANE)
+        if (unix < MIN_SANE || unix > MAX_SANE)
             return;
         finish(unix);
     });
@@ -76,18 +79,36 @@ function query(server, done) {
     });
 }
 
+// The earlier answer of any two that agree, adjusted for the time spent getting the later one.
+function agreeing(answers) {
+    for (var i = 0; i < answers.length; i++) {
+        for (var j = i + 1; j < answers.length; j++) {
+            var a = answers[i].seconds + Math.round((Date.now() - answers[i].at) / 1000);
+            var b = answers[j].seconds + Math.round((Date.now() - answers[j].at) / 1000);
+            if (Math.abs(a - b) <= AGREE_SECONDS)
+                return Math.max(a, b);
+        }
+    }
+    return null;
+}
+
+var answers = [];
+
 function next(index) {
+    var agreed = agreeing(answers);
+    if (agreed !== null) {
+        process.stdout.write(agreed + '\n');
+        process.exit(0);
+        return;
+    }
     if (index >= servers.length) {
         process.exit(1);
         return;
     }
     query(servers[index], function (seconds) {
-        if (seconds === null) {
-            next(index + 1);
-            return;
-        }
-        process.stdout.write(seconds + '\n');
-        process.exit(0);
+        if (seconds !== null)
+            answers.push({ seconds: seconds, at: Date.now() });
+        next(index + 1);
     });
 }
 
